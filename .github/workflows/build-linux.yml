@@ -1,0 +1,83 @@
+name: Build Linux
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      config:
+        description: "Target de configuración (defconfig, x86_64_defconfig, allmodconfig...)"
+        default: "x86_64_defconfig"
+        required: false
+
+env:
+  ARCH: x86_64
+  KCONFIG_TARGET: ${{ github.event.inputs.config || 'x86_64_defconfig' }}
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential bc bison flex libssl-dev libelf-dev \
+            libncurses-dev dwarves pahole cpio kmod rsync \
+            python3 ccache xz-utils zstd
+
+      - name: Cache de ccache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-${{ env.ARCH }}-${{ env.KCONFIG_TARGET }}-${{ github.sha }}
+          restore-keys: |
+            ccache-${{ env.ARCH }}-${{ env.KCONFIG_TARGET }}-
+
+      - name: Configurar
+        run: |
+          # Si el repo trae un .config propio, se respeta; si no, se usa el target
+          if [ -f .config ]; then
+            make olddefconfig
+          else
+            make "$KCONFIG_TARGET"
+          fi
+
+      - name: Compilar kernel y módulos
+        run: |
+          ccache -z
+          make -j"$(nproc)" CC="ccache gcc" HOSTCC="ccache gcc" 2>&1 | tee build.log
+          ccache -s
+
+      - name: Instalar módulos en staging
+        run: |
+          mkdir -p out/rootfs
+          make modules_install INSTALL_MOD_PATH="$PWD/out/rootfs" INSTALL_MOD_STRIP=1
+          cp arch/x86/boot/bzImage out/bzImage
+          cp System.map .config out/
+          make -s kernelrelease > out/kernelrelease
+
+      - name: Subir artefactos
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-${{ env.ARCH }}-${{ github.sha }}
+          path: out/
+          retention-days: 14
+
+      - name: Subir log de compilación
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: build.log
+          retention-days: 7
